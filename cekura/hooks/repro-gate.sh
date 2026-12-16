@@ -1,6 +1,8 @@
 #!/bin/bash
 # Hook: deterministic reproduction gate for self-improve sessions.
-# Runs on PreToolUse for Edit|Write|MultiEdit|NotebookEdit and Bash.
+# Runs on PreToolUse for Edit|Write|MultiEdit|NotebookEdit and Bash — in
+# Claude Code (hooks/hooks.json) and in GitHub Copilot CLI
+# (hooks/copilot-hooks.json; see "normalise the payload" below).
 #
 # While a cekura self-improve session is active (a .cekura/selfimprove.lock is
 # present in cwd or an ancestor), file edits and mutating remote commands are
@@ -46,7 +48,23 @@ fi
 
 INPUT=$(cat)
 
-TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // ""')
+# ---- normalise the payload: Claude Code and GitHub Copilot CLI ----
+# Claude Code sends {tool_name, tool_input}. Copilot CLI sends the same
+# snake_case keys when the hook is registered as PascalCase `PreToolUse`
+# (hooks/copilot-hooks.json), with tool_name already mapped to the Claude
+# name (bash → Bash, create → Write, edit/str_replace_editor/apply_patch →
+# Edit); registered as camelCase `preToolUse` it sends {toolName, toolArgs}
+# with its runtime names and toolArgs as a JSON string. Either way the
+# arguments are Copilot's own: the file is `path` (not `file_path`), new text
+# is `file_text` / `new_str`, str_replace_editor also carries reads
+# (command "view"), and apply_patch passes the raw patch text, not an object.
+TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // .toolName // ""')
+case "$TOOL_NAME" in
+  bash|powershell)                     TOOL_NAME=Bash ;;
+  create)                              TOOL_NAME=Write ;;
+  edit|str_replace_editor|apply_patch) TOOL_NAME=Edit ;;
+esac
+TOOL_INPUT=$(echo "$INPUT" | jq -c '(.tool_input // .toolArgs // {}) | if type == "string" then (fromjson? // .) else . end')
 CWD=$(echo "$INPUT" | jq -r '.cwd // ""')
 [ -z "$CWD" ] && CWD=$(pwd)
 
@@ -197,39 +215,60 @@ STATE=$(gate_state)
 
 case "$TOOL_NAME" in
   Edit|Write|MultiEdit|NotebookEdit)
-    FILE_PATH=$(echo "$INPUT" | jq -r '.tool_input.file_path // .tool_input.notebook_path // ""')
-    # host-agent state + session bookkeeping always writable
-    case "$FILE_PATH" in
-      */.cekura/*|*/.claude/*|*/.codex/*|*/.cursor/*|*/.gemini/*|*/.agents/*) exit 0 ;;
-    esac
+    # Copilot's str_replace_editor reads files too; a view is not a write.
+    [ "$(echo "$TOOL_INPUT" | jq -r 'objects | .command // ""')" = "view" ] && exit 0
+    if [ "$(echo "$TOOL_INPUT" | jq -r 'type')" = "string" ]; then
+      # apply_patch: every file the patch adds, updates, deletes or moves to
+      PATCH=$(echo "$TOOL_INPUT" | jq -r '.')
+      FILE_PATHS=$(sed -nE 's/^\*\*\* (Add File|Update File|Delete File|Move to): *//p' <<< "$PATCH")
+      NEW_CONTENT=$(grep '^+' <<< "$PATCH")
+    else
+      FILE_PATHS=$(echo "$TOOL_INPUT" | jq -r '.file_path // .notebook_path // .path // ""')
+      NEW_CONTENT=$(echo "$TOOL_INPUT" | jq -r '(.content // .new_string // .file_text // .new_str // (.edits // [] | map(.new_string // "") | join("\n")) // "")' 2>/dev/null)
+    fi
+    # No path we can identify: fail open. Claude Code always sends one, so this
+    # only covers an argument shape we don't know yet, where guessing wrong would
+    # deny every edit in the user's session.
+    [ -z "$(tr -d '[:space:]' <<< "$FILE_PATHS")" ] && exit 0
     ALLOWED=$(authority_paths allowed_paths)
     FORBIDDEN=$(authority_paths forbidden_paths)
-    if [ "$FORBIDDEN" != "__UNKNOWN__" ] && [ "$FORBIDDEN" != "__ABSENT__" ] \
-       && path_matches "$FILE_PATH" "$FORBIDDEN"; then
-      deny "Path is in the manifest's authority.forbidden_paths ($FILE_PATH) — never editable in a self-improve session."
-    fi
-    if [ "$STATE" = "ok" ] || [ "$STATE" = "override" ]; then
-      # gate passed — still enforce declared write authority
-      if [ "$ALLOWED" != "__UNKNOWN__" ] && [ "$ALLOWED" != "__ABSENT__" ] \
-         && ! path_matches "$FILE_PATH" "$ALLOWED"; then
-        deny "Path is outside the manifest's authority.allowed_paths ($FILE_PATH). Declared allowed paths govern every write in a self-improve session."
+    INJECT=0
+    echo "$NEW_CONTENT" | grep -q "CEKURA-REPRO-INJECT" && INJECT=1
+    # Every path must pass; a patch touching one disallowed file is denied whole.
+    while IFS= read -r FILE_PATH; do
+      [ -z "$FILE_PATH" ] && continue
+      case "$FILE_PATH" in /*) ;; *) FILE_PATH="$CWD/$FILE_PATH" ;; esac
+      # host-agent state + session bookkeeping always writable
+      case "$FILE_PATH" in
+        */.cekura/*|*/.claude/*|*/.codex/*|*/.cursor/*|*/.gemini/*|*/.agents/*) continue ;;
+      esac
+      if [ "$FORBIDDEN" != "__UNKNOWN__" ] && [ "$FORBIDDEN" != "__ABSENT__" ] \
+         && path_matches "$FILE_PATH" "$FORBIDDEN"; then
+        deny "Path is in the manifest's authority.forbidden_paths ($FILE_PATH) — never editable in a self-improve session."
       fi
-      exit 0
-    fi
-    # gate open: fault injection only, and only within declared authority
-    NEW_CONTENT=$(echo "$INPUT" | jq -r '(.tool_input.content // .tool_input.new_string // (.tool_input.edits // [] | map(.new_string // "") | join("\n")) // "")' 2>/dev/null)
-    if echo "$NEW_CONTENT" | grep -q "CEKURA-REPRO-INJECT"; then
-      if [ "$ALLOWED" = "__UNKNOWN__" ] || [ "$ALLOWED" = "__ABSENT__" ] \
-         || path_matches "$FILE_PATH" "$ALLOWED"; then
-        exit 0   # deterministic-mode fault injection — pre-gate by design
+      if [ "$STATE" = "ok" ] || [ "$STATE" = "override" ]; then
+        # gate passed — still enforce declared write authority
+        if [ "$ALLOWED" != "__UNKNOWN__" ] && [ "$ALLOWED" != "__ABSENT__" ] \
+           && ! path_matches "$FILE_PATH" "$ALLOWED"; then
+          deny "Path is outside the manifest's authority.allowed_paths ($FILE_PATH). Declared allowed paths govern every write in a self-improve session."
+        fi
+        continue
       fi
-      deny "CEKURA-REPRO-INJECT edit outside authority.allowed_paths ($FILE_PATH) — fault injection is confined to the declared editable surface."
-    fi
-    deny "$GATE_MSG (blocked: $TOOL_NAME on ${FILE_PATH:-unknown file})"
+      # gate open: fault injection only, and only within declared authority
+      if [ "$INJECT" = 1 ]; then
+        if [ "$ALLOWED" = "__UNKNOWN__" ] || [ "$ALLOWED" = "__ABSENT__" ] \
+           || path_matches "$FILE_PATH" "$ALLOWED"; then
+          continue   # deterministic-mode fault injection — pre-gate by design
+        fi
+        deny "CEKURA-REPRO-INJECT edit outside authority.allowed_paths ($FILE_PATH) — fault injection is confined to the declared editable surface."
+      fi
+      deny "$GATE_MSG (blocked: $TOOL_NAME on $FILE_PATH)"
+    done <<< "$FILE_PATHS"
+    exit 0
     ;;
   Bash)
     [ "$STATE" = "ok" ] || [ "$STATE" = "override" ] && exit 0
-    CMD=$(echo "$INPUT" | jq -r '.tool_input.command // ""')
+    CMD=$(echo "$TOOL_INPUT" | jq -r 'objects | .command // ""')
     CLONE_OK=0
     clone_scoped "$CMD" && CLONE_OK=1
     # Generic mutation heuristics — no provider list. Local hosts stay allowed

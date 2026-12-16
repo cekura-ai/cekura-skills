@@ -1,4 +1,13 @@
 {
   "version": 1,
-  "hooks": {}
+  "hooks": {
+    "PreToolUse": [
+      {
+        "type": "command",
+        "matcher": "Edit|Write|Bash",
+        "bash": "[ -f \"$PLUGIN_ROOT/hooks/repro-gate.sh\" ] || exit 0; exec bash \"$PLUGIN_ROOT/hooks/repro-gate.sh\"",
+        "timeoutSec": 10
+      }
+    ]
+  }
 }
