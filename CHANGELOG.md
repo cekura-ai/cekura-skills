@@ -4,6 +4,31 @@ All notable changes to the Cekura plugin. Versions follow
 [semantic versioning](https://semver.org); the Claude plugin version lives in
 `cekura/.claude-plugin/plugin.json` (single source — see CLAUDE.md).
 
+## 0.19.10 — 2026-12-16
+
+**The reproduction gate now enforces on GitHub Copilot CLI (#176).**
+`cekura-self-improving-agent` 3.0.3. It never had: since 0.17.2 Copilot has
+loaded an empty hooks file, so a self-improve session there ran on prose
+invariants only.
+
+- **`cekura/hooks/copilot-hooks.json`** registers `repro-gate.sh` on
+  PascalCase `PreToolUse` with matcher `Edit|Write|Bash`, which Copilot maps
+  onto its `bash`/`powershell`, `create` and `edit`/`str_replace_editor`/
+  `apply_patch` tools. The command takes the plugin root from `$PLUGIN_ROOT`
+  and exits 0 when the script is not there, so a Copilot release that does
+  not export it loses the gate rather than every tool call (the 0.17.2
+  failure).
+- **`repro-gate.sh`** normalises both payload shapes before deciding:
+  `tool_name`/`tool_input` (Claude Code, and Copilot's PascalCase format) or
+  `toolName`/`toolArgs` (Copilot's camelCase format, runtime tool names,
+  arguments as a JSON string). It reads Copilot's argument names (`path`,
+  `file_text`, `new_str`), lets `str_replace_editor` views through, and checks
+  every file an `apply_patch` adds, updates, deletes or moves to. Without
+  this, Copilot's own writes to `.cekura/` (the `repro.json` that opens the
+  gate) were denied and `forbidden_paths` never matched.
+- A write whose path cannot be identified is allowed (fail-open). Claude Code
+  always sends a path, so its decisions are unchanged.
+
 ## 0.19.9 — 2026-11-26
 
 **Commands and skills pre-approve only the tools their steps use.** A tool in
